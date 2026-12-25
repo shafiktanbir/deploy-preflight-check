@@ -1,0 +1,17 @@
+{
+  "service": "orders-api",
+  "required_env": [
+    "HOME",
+    "PATH"
+  ],
+  "tcp_targets": [
+    {
+      "host": "1.1.1.1",
+      "port": 443
+    }
+  ],
+  "disk": {
+    "path": "/",
+    "min_free_mb": 256
+  }
+}
