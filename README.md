@@ -17,6 +17,9 @@ python3 preflight.py --config config.json --timeout 3.0
 
 # Structured JSON output for CI/CD logs
 python3 preflight.py --config config.json --json
+
+# Run built-in error validation test cases
+python3 preflight.py --self-test
 ```
 
 ## Configuration (`config.json`)
