@@ -14,81 +14,49 @@ jobs:
     name: Automated AI PR Review
     runs-on: ubuntu-latest
     steps:
-      - name: Run AI code review via GitHub Models
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
+      - name: Checkout PR code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build PR diff prompt
         run: |
-          set -euo pipefail
+          git diff "origin/${{ github.event.pull_request.base.ref }}...HEAD" -- preflight.py config.json README.md > /tmp/pr.diff
+          {
+            echo "Review the following pull request diff for ${{ github.repository }}#${{ github.event.pull_request.number }}:"
+            echo ""
+            echo '```diff'
+            head -c 20000 /tmp/pr.diff
+            echo ""
+            echo '```'
+          } > /tmp/review_prompt.md
 
-          curl -fsSL \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github.v3.diff" \
-            "https://api.github.com/repos/$REPO/pulls/$PR_NUMBER" > /tmp/pr.diff
+      - name: Run AI code review via GitHub Models
+        id: ai_review
+        uses: actions/ai-inference@v1
+        with:
+          model: openai/gpt-4o-mini
+          system-prompt: |
+            You are a senior DevOps and Python code reviewer.
+            Review the pull request diff concisely and directly.
+            Identify concrete bugs, edge cases, input validation gaps, security concerns,
+            or error-handling improvements with specific file names and fixes.
+            If all issues are resolved and the diff is clean, state that clearly.
+          prompt-file: /tmp/review_prompt.md
 
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          pr_diff = Path("/tmp/pr.diff").read_text(encoding="utf-8", errors="replace")
-          if len(pr_diff) > 24000:
-              pr_diff = pr_diff[:24000] + "\n... [diff truncated]"
-
-          payload = {
-              "model": "openai/gpt-4o-mini",
-              "temperature": 0.2,
-              "messages": [
-                  {
-                      "role": "system",
-                      "content": (
-                          "You are a senior DevOps and Python code reviewer. "
-                          "Review the pull request diff concisely and directly. "
-                          "Point out concrete bugs, edge cases, input validation gaps, security issues, "
-                          "or error-handling improvements with specific file names and recommendations. "
-                          "If previous issues are resolved and the diff is solid, state that clearly."
-                      ),
-                  },
-                  {
-                      "role": "user",
-                      "content": f"Review this pull request diff for `{os.environ['REPO']}#{os.environ['PR_NUMBER']}`:\n\n```diff\n{pr_diff}\n```",
-                  },
-              ],
-          }
-          Path("/tmp/model_request.json").write_text(json.dumps(payload), encoding="utf-8")
-          PY
-
-          HTTP_CODE=$(curl -sS --compressed -w "%{http_code}" -o /tmp/model_response.json \
-            -X POST "https://models.github.ai/inference/chat/completions" \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Content-Type: application/json" \
-            -d @/tmp/model_request.json)
-
-          echo "GitHub Models HTTP status: $HTTP_CODE"
-          if [ "$HTTP_CODE" -ne 200 ]; then
-            cat /tmp/model_response.json
-            exit 1
-          fi
-
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          resp = json.loads(Path("/tmp/model_response.json").read_text(encoding="utf-8"))
-          review_text = resp["choices"][0]["message"]["content"].strip()
-          review_payload = {
-              "body": f"### AI Code Review (`openai/gpt-4o-mini` via GitHub Models)\n\n{review_text}",
-              "event": "COMMENT",
-          }
-          Path("/tmp/review_payload.json").write_text(json.dumps(review_payload), encoding="utf-8")
-          PY
-
-          curl -fsSL -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            -H "Content-Type: application/json" \
-            "https://api.github.com/repos/$REPO/pulls/$PR_NUMBER/reviews" \
-            -d @/tmp/review_payload.json > /dev/null
-
-          echo "AI code review posted to PR #$PR_NUMBER."
+      - name: Post AI review on Pull Request
+        uses: actions/github-script@v7
+        env:
+          RESPONSE_FILE: ${{ steps.ai_review.outputs.response-file }}
+        with:
+          script: |
+            const fs = require("fs");
+            const reviewText = fs.readFileSync(process.env.RESPONSE_FILE, "utf8").trim();
+            const body = `### AI Code Review (\`openai/gpt-4o-mini\` via GitHub Models)\n\n${reviewText}`;
+            await github.rest.pulls.createReview({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+              event: "COMMENT",
+              body,
+            });
