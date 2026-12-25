@@ -10,6 +10,12 @@
       "port": 443
     }
   ],
+  "http_endpoints": [
+    {
+      "url": "https://api.github.com/zen",
+      "expected_status": 200
+    }
+  ],
   "disk": {
     "path": "/",
     "min_free_mb": 256

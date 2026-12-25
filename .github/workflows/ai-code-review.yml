@@ -7,96 +7,118 @@ on:
 permissions:
   contents: read
   pull-requests: write
-  models: read
 
 jobs:
   ai-review:
-    name: Automated AI PR Review
+    name: Automated Gemini AI PR Review
     runs-on: ubuntu-latest
     steps:
-      - name: Run AI code review via GitHub Models
+      - name: Checkout PR code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gemini AI code review and post PR review
         env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
           python3 - <<'PY'
           import json
           import os
+          import subprocess
           import sys
           import urllib.error
+          import urllib.parse
           import urllib.request
 
-          token = os.environ["GH_TOKEN"]
-          repo = os.environ["REPO"]
+          api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+          if not api_key:
+              print("GEMINI_API_KEY secret is not configured.", file=sys.stderr)
+              sys.exit(1)
+
+          base_ref = os.environ["BASE_REF"]
           pr_number = os.environ["PR_NUMBER"]
+          repo = os.environ["REPO"]
+          gh_token = os.environ["GH_TOKEN"]
 
-          def github_request(url: str, method: str = "GET", payload: dict | None = None, accept: str = "application/vnd.github+json"):
-              headers = {
-                  "Authorization": f"Bearer {token}",
-                  "Accept": accept,
-                  "User-Agent": "deploy-preflight-ai-reviewer",
+          diff = subprocess.check_output(
+              ["git", "diff", f"origin/{base_ref}...HEAD", "--", "preflight.py", "config.json", "README.md"],
+              text=True,
+          )
+          if len(diff) > 20000:
+              diff = diff[:20000] + "\n... [diff truncated]"
+
+          prompt = (
+              "You are a senior DevOps and Python code reviewer.\n"
+              "Review the following pull request diff concisely and directly.\n"
+              "Identify concrete bugs, edge cases, input validation gaps, security issues, "
+              "or error-handling improvements with specific file names and fixes.\n"
+              "If previous issues are resolved and the diff is solid, state that clearly.\n\n"
+              f"Pull request: {repo}#{pr_number}\n\n"
+              f"```diff\n{diff}\n```"
+          )
+
+          payload = json.dumps(
+              {
+                  "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                  "generationConfig": {"temperature": 0.2},
               }
-              data = None
-              if payload is not None:
-                  data = json.dumps(payload).encode("utf-8")
-                  headers["Content-Type"] = "application/json"
-              req = urllib.request.Request(url, data=data, headers=headers, method=method)
-              with urllib.request.urlopen(req, timeout=60) as resp:
-                  return resp.read().decode("utf-8")
+          ).encode("utf-8")
 
-          diff_url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}"
-          pr_diff = github_request(diff_url, accept="application/vnd.github.v3.diff")
-          if len(pr_diff) > 24000:
-              pr_diff = pr_diff[:24000] + "\n... [diff truncated]"
+          encoded_key = urllib.parse.quote(api_key, safe="")
+          endpoints = [
+              f"https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent?key={encoded_key}",
+              f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={encoded_key}",
+          ]
+          if not api_key.startswith("AQ."):
+              endpoints.reverse()
 
-          model_payload = {
-              "model": "openai/gpt-4o-mini",
-              "temperature": 0.2,
-              "messages": [
-                  {
-                      "role": "system",
-                      "content": (
-                          "You are a senior DevOps and Python code reviewer. "
-                          "Review the pull request diff concisely and directly. "
-                          "Point out concrete bugs, edge cases, input validation gaps, security issues, "
-                          "or error-handling improvements with specific file names and recommendations. "
-                          "If previous issues are resolved and the diff is solid, state that clearly."
-                      ),
-                  },
-                  {
-                      "role": "user",
-                      "content": f"Review this pull request diff for `{repo}#{pr_number}`:\n\n```diff\n{pr_diff}\n```",
-                  },
-              ],
-          }
+          response_data = None
+          last_error = ""
+          for url in endpoints:
+              req = urllib.request.Request(
+                  url,
+                  data=payload,
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      response_data = json.loads(resp.read().decode("utf-8"))
+                      break
+              except urllib.error.HTTPError as exc:
+                  err_body = exc.read().decode("utf-8", errors="replace")
+                  last_error = f"HTTP {exc.code}: {err_body[:400]}"
+              except Exception as exc:
+                  last_error = str(exc)
 
-          req = urllib.request.Request(
-              "https://models.github.ai/inference/chat/completions",
-              data=json.dumps(model_payload).encode("utf-8"),
+          if not response_data:
+              print(f"Gemini API call failed: {last_error}", file=sys.stderr)
+              sys.exit(1)
+
+          candidates = response_data.get("candidates", [])
+          parts = candidates[0]["content"]["parts"] if candidates else []
+          review_text = "\n".join(p.get("text", "") for p in parts).strip()
+          if not review_text:
+              print("Gemini returned an empty review.", file=sys.stderr)
+              sys.exit(1)
+
+          review_body = f"### AI Code Review (Gemini 3.5 Flash Lite)\n\n{review_text}"
+          review_req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/pulls/{pr_number}/reviews",
+              data=json.dumps({"body": review_body, "event": "COMMENT"}).encode("utf-8"),
               headers={
-                  "Authorization": f"Bearer {token}",
-                  "Content-Type": "application/json",
+                  "Authorization": f"Bearer {gh_token}",
                   "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "User-Agent": "deploy-preflight-ai-reviewer",
               },
               method="POST",
           )
-          try:
-              with urllib.request.urlopen(req, timeout=60) as resp:
-                  model_resp = json.loads(resp.read().decode("utf-8"))
-          except urllib.error.HTTPError as exc:
-              body = exc.read().decode("utf-8", errors="replace")
-              print(f"GitHub Models API error {exc.code}: {body}", file=sys.stderr)
-              sys.exit(1)
-
-          review_text = model_resp["choices"][0]["message"]["content"].strip()
-          review_body = f"### AI Code Review (`openai/gpt-4o-mini` via GitHub Models)\n\n{review_text}"
-
-          review_url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}/reviews"
-          github_request(
-              review_url,
-              method="POST",
-              payload={"body": review_body, "event": "COMMENT"},
-          )
-          print("AI review posted successfully.")
+          with urllib.request.urlopen(review_req, timeout=30) as resp:
+              print(f"Posted AI review to PR #{pr_number} (HTTP {resp.status}).")
           PY
