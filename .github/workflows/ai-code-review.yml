@@ -1,0 +1,102 @@
+name: AI Code Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  models: read
+
+jobs:
+  ai-review:
+    name: Automated AI PR Review
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run AI code review via GitHub Models
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          pr_number = os.environ["PR_NUMBER"]
+
+          def github_request(url: str, method: str = "GET", payload: dict | None = None, accept: str = "application/vnd.github+json"):
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": accept,
+                  "User-Agent": "deploy-preflight-ai-reviewer",
+              }
+              data = None
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  return resp.read().decode("utf-8")
+
+          diff_url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}"
+          pr_diff = github_request(diff_url, accept="application/vnd.github.v3.diff")
+          if len(pr_diff) > 24000:
+              pr_diff = pr_diff[:24000] + "\n... [diff truncated]"
+
+          model_payload = {
+              "model": "openai/gpt-4o-mini",
+              "temperature": 0.2,
+              "messages": [
+                  {
+                      "role": "system",
+                      "content": (
+                          "You are a senior DevOps and Python code reviewer. "
+                          "Review the pull request diff concisely and directly. "
+                          "Point out concrete bugs, edge cases, input validation gaps, security issues, "
+                          "or error-handling improvements with specific file names and recommendations. "
+                          "If previous issues are resolved and the diff is solid, state that clearly."
+                      ),
+                  },
+                  {
+                      "role": "user",
+                      "content": f"Review this pull request diff for `{repo}#{pr_number}`:\n\n```diff\n{pr_diff}\n```",
+                  },
+              ],
+          }
+
+          req = urllib.request.Request(
+              "https://models.github.ai/inference/chat/completions",
+              data=json.dumps(model_payload).encode("utf-8"),
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Content-Type": "application/json",
+                  "Accept": "application/vnd.github+json",
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  model_resp = json.loads(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as exc:
+              body = exc.read().decode("utf-8", errors="replace")
+              print(f"GitHub Models API error {exc.code}: {body}", file=sys.stderr)
+              sys.exit(1)
+
+          review_text = model_resp["choices"][0]["message"]["content"].strip()
+          review_body = f"### AI Code Review (`openai/gpt-4o-mini` via GitHub Models)\n\n{review_text}"
+
+          review_url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}/reviews"
+          github_request(
+              review_url,
+              method="POST",
+              payload={"body": review_body, "event": "COMMENT"},
+          )
+          print("AI review posted successfully.")
+          PY
