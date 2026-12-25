@@ -7,11 +7,10 @@ on:
 permissions:
   contents: read
   pull-requests: write
-  models: read
 
 jobs:
   ai-review:
-    name: Automated AI PR Review
+    name: Automated Gemini AI PR Review
     runs-on: ubuntu-latest
     steps:
       - name: Checkout PR code
@@ -19,44 +18,107 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Build PR diff prompt
-        run: |
-          git diff "origin/${{ github.event.pull_request.base.ref }}...HEAD" -- preflight.py config.json README.md > /tmp/pr.diff
-          {
-            echo "Review the following pull request diff for ${{ github.repository }}#${{ github.event.pull_request.number }}:"
-            echo ""
-            echo '```diff'
-            head -c 20000 /tmp/pr.diff
-            echo ""
-            echo '```'
-          } > /tmp/review_prompt.md
-
-      - name: Run AI code review via GitHub Models
-        id: ai_review
-        uses: actions/ai-inference@v1
-        with:
-          model: openai/gpt-4o-mini
-          system-prompt: |
-            You are a senior DevOps and Python code reviewer.
-            Review the pull request diff concisely and directly.
-            Identify concrete bugs, edge cases, input validation gaps, security concerns,
-            or error-handling improvements with specific file names and fixes.
-            If all issues are resolved and the diff is clean, state that clearly.
-          prompt-file: /tmp/review_prompt.md
-
-      - name: Post AI review on Pull Request
-        uses: actions/github-script@v7
+      - name: Run Gemini AI code review and post PR review
         env:
-          RESPONSE_FILE: ${{ steps.ai_review.outputs.response-file }}
-        with:
-          script: |
-            const fs = require("fs");
-            const reviewText = fs.readFileSync(process.env.RESPONSE_FILE, "utf8").trim();
-            const body = `### AI Code Review (\`openai/gpt-4o-mini\` via GitHub Models)\n\n${reviewText}`;
-            await github.rest.pulls.createReview({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: context.issue.number,
-              event: "COMMENT",
-              body,
-            });
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+          if not api_key:
+              print("GEMINI_API_KEY secret is not configured.", file=sys.stderr)
+              sys.exit(1)
+
+          base_ref = os.environ["BASE_REF"]
+          pr_number = os.environ["PR_NUMBER"]
+          repo = os.environ["REPO"]
+          gh_token = os.environ["GH_TOKEN"]
+
+          diff = subprocess.check_output(
+              ["git", "diff", f"origin/{base_ref}...HEAD", "--", "preflight.py", "config.json", "README.md"],
+              text=True,
+          )
+          if len(diff) > 20000:
+              diff = diff[:20000] + "\n... [diff truncated]"
+
+          prompt = (
+              "You are a senior DevOps and Python code reviewer.\n"
+              "Review the following pull request diff concisely and directly.\n"
+              "Identify concrete bugs, edge cases, input validation gaps, security issues, "
+              "or error-handling improvements with specific file names and fixes.\n"
+              "If previous issues are resolved and the diff is solid, state that clearly.\n\n"
+              f"Pull request: {repo}#{pr_number}\n\n"
+              f"```diff\n{diff}\n```"
+          )
+
+          payload = json.dumps(
+              {
+                  "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                  "generationConfig": {"temperature": 0.2},
+              }
+          ).encode("utf-8")
+
+          encoded_key = urllib.parse.quote(api_key, safe="")
+          endpoints = [
+              f"https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key={encoded_key}",
+              f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={encoded_key}",
+          ]
+          if not api_key.startswith("AQ."):
+              endpoints.reverse()
+
+          response_data = None
+          last_error = ""
+          for url in endpoints:
+              req = urllib.request.Request(
+                  url,
+                  data=payload,
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      response_data = json.loads(resp.read().decode("utf-8"))
+                      break
+              except urllib.error.HTTPError as exc:
+                  err_body = exc.read().decode("utf-8", errors="replace")
+                  last_error = f"HTTP {exc.code}: {err_body[:400]}"
+              except Exception as exc:
+                  last_error = str(exc)
+
+          if not response_data:
+              print(f"Gemini API call failed: {last_error}", file=sys.stderr)
+              sys.exit(1)
+
+          candidates = response_data.get("candidates", [])
+          parts = candidates[0]["content"]["parts"] if candidates else []
+          review_text = "\n".join(p.get("text", "") for p in parts).strip()
+          if not review_text:
+              print("Gemini returned an empty review.", file=sys.stderr)
+              sys.exit(1)
+
+          review_body = f"### AI Code Review (Gemini 2.5 Flash)\n\n{review_text}"
+          review_req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/pulls/{pr_number}/reviews",
+              data=json.dumps({"body": review_body, "event": "COMMENT"}).encode("utf-8"),
+              headers={
+                  "Authorization": f"Bearer {gh_token}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "User-Agent": "deploy-preflight-ai-reviewer",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(review_req, timeout=30) as resp:
+              print(f"Posted AI review to PR #{pr_number} (HTTP {resp.status}).")
+          PY
