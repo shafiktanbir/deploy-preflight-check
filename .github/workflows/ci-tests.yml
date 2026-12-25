@@ -1,0 +1,36 @@
+name: Preflight Self-Tests
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    name: Validate Error & Edge Cases
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run built-in error validation test cases
+        run: python3 preflight.py --self-test
+
+      - name: Verify invalid CLI arguments return exit code 2
+        run: |
+          set +e
+          python3 preflight.py --timeout -1
+          CODE=$?
+          if [ "$CODE" -ne 2 ]; then
+            echo "Expected exit code 2 for negative timeout, got $CODE"
+            exit 1
+          fi
+          python3 preflight.py --config missing-file.json
+          CODE=$?
+          if [ "$CODE" -ne 2 ]; then
+            echo "Expected exit code 2 for missing config, got $CODE"
+            exit 1
+          fi
+          echo "CLI error exit-code checks passed."

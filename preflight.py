@@ -37,9 +37,34 @@ def check_env_vars(required_vars: list[str]) -> list[dict]:
 
 def check_tcp_targets(targets: list[dict], timeout: float) -> list[dict]:
     results = []
-    for target in targets:
-        host = target["host"]
-        port = int(target["port"])
+    for index, target in enumerate(targets):
+        host = target.get("host")
+        raw_port = target.get("port")
+        if not isinstance(host, str) or not host.strip():
+            results.append(
+                {
+                    "check": f"tcp:index-{index}",
+                    "passed": False,
+                    "detail": "missing or empty 'host' field in config",
+                }
+            )
+            continue
+
+        try:
+            port = int(raw_port)
+            if not (1 <= port <= 65535):
+                raise ValueError("port out of range")
+        except (TypeError, ValueError):
+            results.append(
+                {
+                    "check": f"tcp:{host.strip()}:{raw_port}",
+                    "passed": False,
+                    "detail": "invalid port (must be an integer between 1 and 65535)",
+                }
+            )
+            continue
+
+        host = host.strip()
         label = f"tcp:{host}:{port}"
         try:
             with socket.create_connection((host, port), timeout=timeout):
@@ -81,7 +106,18 @@ def check_http_endpoints(endpoints: list[dict], timeout: float) -> list[dict]:
             )
             continue
 
-        expected_status = int(endpoint.get("expected_status", 200))
+        try:
+            expected_status = int(endpoint.get("expected_status", 200))
+        except (TypeError, ValueError):
+            results.append(
+                {
+                    "check": label,
+                    "passed": False,
+                    "detail": "invalid 'expected_status' (must be an integer)",
+                }
+            )
+            continue
+
         req = urllib.request.Request(
             url,
             headers={"User-Agent": "deploy-preflight-check/1.0"},
@@ -115,7 +151,11 @@ def check_http_endpoints(endpoints: list[dict], timeout: float) -> list[dict]:
 
 
 def check_disk_space(path: str, min_free_mb: int) -> dict:
-    usage = shutil.disk_usage(path)
+    try:
+        usage = shutil.disk_usage(path)
+    except OSError as exc:
+        return {"check": f"disk:{path}", "passed": False, "detail": str(exc)}
+
     free_mb = usage.free // (1024 * 1024)
     passed = free_mb >= min_free_mb
     return {
@@ -127,7 +167,10 @@ def check_disk_space(path: str, min_free_mb: int) -> dict:
 
 def load_config(config_path: Path) -> dict:
     with config_path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError("Configuration root must be a JSON object.")
+    return data
 
 
 def run_preflight(config: dict, timeout: float) -> list[dict]:
@@ -148,6 +191,60 @@ def run_preflight(config: dict, timeout: float) -> list[dict]:
     return results
 
 
+def run_self_test() -> int:
+    """Validate error-handling test cases without external network dependencies."""
+    cases = [
+        (
+            "missing env var fails cleanly",
+            check_env_vars(["__PREFLIGHT_MISSING_VAR__"])[0]["passed"] is False,
+        ),
+        (
+            "missing TCP host fails cleanly",
+            check_tcp_targets([{"port": 80}], 1.0)[0]["passed"] is False,
+        ),
+        (
+            "out-of-range TCP port fails cleanly",
+            check_tcp_targets([{"host": "127.0.0.1", "port": 70000}], 1.0)[0][
+                "passed"
+            ]
+            is False,
+        ),
+        (
+            "missing HTTP url field fails cleanly",
+            check_http_endpoints([{}], 1.0)[0]["passed"] is False,
+        ),
+        (
+            "disallowed file:// URL scheme rejected",
+            check_http_endpoints([{"url": "file:///etc/passwd"}], 1.0)[0][
+                "passed"
+            ]
+            is False,
+        ),
+        (
+            "non-integer expected_status rejected",
+            check_http_endpoints(
+                [{"url": "https://example.com", "expected_status": "ok"}], 1.0
+            )[0]["passed"]
+            is False,
+        ),
+        (
+            "invalid disk mount path fails cleanly",
+            check_disk_space("/nonexistent-preflight-mount", 10)["passed"]
+            is False,
+        ),
+    ]
+
+    failed = 0
+    for name, ok in cases:
+        status = "PASS" if ok else "FAIL"
+        if not ok:
+            failed += 1
+        print(f"[SELF-TEST {status}] {name}")
+
+    print(f"Self-test summary: {len(cases) - failed}/{len(cases)} passed.")
+    return 1 if failed else 0
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run pre-deployment checks from a JSON manifest."
@@ -162,23 +259,40 @@ def parse_args() -> argparse.Namespace:
         "--timeout",
         type=float,
         default=3.0,
-        help="Network timeout in seconds for TCP and HTTP checks.",
+        help="Network timeout in seconds for TCP and HTTP checks (must be > 0).",
     )
     parser.add_argument(
         "--json",
         action="store_true",
         help="Emit check results as JSON for CI/CD pipelines.",
     )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in error validation test cases and exit.",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    if args.self_test:
+        return run_self_test()
+
+    if args.timeout <= 0:
+        print("ERROR: --timeout must be greater than 0.", file=sys.stderr)
+        return 2
+
     if not args.config.is_file():
         print(f"ERROR: Config file not found: {args.config}", file=sys.stderr)
         return 2
 
-    config = load_config(args.config)
+    try:
+        config = load_config(args.config)
+    except (json.JSONDecodeError, ValueError, OSError) as exc:
+        print(f"ERROR: Invalid configuration file: {exc}", file=sys.stderr)
+        return 2
+
     results = run_preflight(config, args.timeout)
     failed = sum(1 for item in results if not item["passed"])
 
