@@ -8,8 +8,16 @@ import shutil
 import socket
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevent automatic redirects so health checks validate exact status codes."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def check_env_vars(required_vars: list[str]) -> list[dict]:
@@ -47,17 +55,40 @@ def check_tcp_targets(targets: list[dict], timeout: float) -> list[dict]:
 
 def check_http_endpoints(endpoints: list[dict], timeout: float) -> list[dict]:
     results = []
-    for endpoint in endpoints:
-        url = endpoint["url"]
-        expected_status = int(endpoint.get("expected_status", 200))
+    opener = urllib.request.build_opener(NoRedirectHandler())
+    for index, endpoint in enumerate(endpoints):
+        url = endpoint.get("url")
+        if not isinstance(url, str) or not url.strip():
+            results.append(
+                {
+                    "check": f"http:index-{index}",
+                    "passed": False,
+                    "detail": "missing or empty 'url' field in config",
+                }
+            )
+            continue
+
+        url = url.strip()
         label = f"http:{url}"
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            results.append(
+                {
+                    "check": label,
+                    "passed": False,
+                    "detail": "invalid URL (must include http:// or https:// and host)",
+                }
+            )
+            continue
+
+        expected_status = int(endpoint.get("expected_status", 200))
         req = urllib.request.Request(
             url,
             headers={"User-Agent": "deploy-preflight-check/1.0"},
             method="GET",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 status = resp.getcode()
                 passed = status == expected_status
                 results.append(
